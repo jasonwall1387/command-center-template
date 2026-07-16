@@ -427,11 +427,12 @@ function parseSqlRows(p) {
 }
 function panelMetrics() {
   const body = $("#p-metrics .body");
-  if (!MOCK && isPlaceholder(CFG.supabaseProjectRef)) {
-    body.innerHTML = `<div class="mut">configure CFG.supabaseProjectRef to enable this panel (see README)</div>`;
-    return;
-  }
-  body.innerHTML = `<div id="mt-metrics"><span class="mut">Metrics loading...</span></div>
+  // Supabase and Apollo are independent optional connectors sharing this panel - a
+  // placeholder Supabase ref must only disable the metrics half, never the Apollo half.
+  const metricsReady = MOCK || !isPlaceholder(CFG.supabaseProjectRef);
+  body.innerHTML = `<div id="mt-metrics">${metricsReady
+      ? '<span class="mut">Metrics loading...</span>'
+      : '<span class="mut">configure CFG.supabaseProjectRef to enable this panel (see README)</span>'}</div>
                     <!-- --- optional: delete if you don't use Apollo.io --- -->
                     <div id="mt-apollo" style="margin-top:6px"><span class="mut">Apollo loading...</span></div>`;
   const sub = (id, key, interval, draw) => {
@@ -441,11 +442,13 @@ function panelMetrics() {
       else el.innerHTML = `<span class="${AUTHZ.has(ev.error.code) ? "bad" : "warn"}">${escapeHtml(errCopy(ev.error))}</span>`;
     }));
   };
-  sub("#mt-metrics", "metrics", 300000, (p, el) => {
-    const r = parseSqlRows(p)[0] || {};
-    const pairs = Object.entries(r).map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(String(v))}`);
-    el.innerHTML = pairs.length ? `<b>Metrics</b> - ${pairs.join(", ")}` : `<span class="mut">no rows returned</span>`;
-  });
+  if (metricsReady) {
+    sub("#mt-metrics", "metrics", 300000, (p, el) => {
+      const r = parseSqlRows(p)[0] || {};
+      const pairs = Object.entries(r).map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(String(v))}`);
+      el.innerHTML = pairs.length ? `<b>Metrics</b> - ${pairs.join(", ")}` : `<span class="mut">no rows returned</span>`;
+    });
+  }
   // --- optional: delete if you don't use Apollo.io ---
   sub("#mt-apollo", "apolloSequences", 300000, (p, el) => {
     // Field names per fixtures meta.reconcile APOLLO - unique_scheduled as enrolled proxy

@@ -1,0 +1,7 @@
+{
+  "name": "command-center-template",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}

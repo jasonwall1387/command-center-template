@@ -6,7 +6,7 @@ A single-file, mock-first daily dashboard that runs as a Claude artifact over yo
 
 This is a private, live dashboard over YOUR claude.ai connectors, hosted for free as a Claude artifact. It reads your calendar, tasks, inbox, metrics, and automation health through the MCP connectors you have already added in claude.ai, and renders them as a one-page cockpit you open each morning.
 
-![Command Center screenshot placeholder](docs/screenshot.png)
+(screenshot: add your own mock-mode capture here)
 
 Artifacts with MCP can never be shared publicly - this is a personal cockpit, and your credentials never leave your account. When an artifact declares MCP connectors, claude.ai locks it to your session: there is no public share link, no exported copy that carries your tokens, and no server in the middle. The page calls `window.claude.mcp` in your own browser, against your own connected accounts.
 
@@ -120,3 +120,5 @@ Set each automation's expected cadence in the `JOBS` table so the panel knows wh
 **Why single-file.** The whole dashboard is one HTML file with no build step. It is the unit an artifact actually is, it is trivial to publish and diff, and there is nothing to install or keep in sync.
 
 **Why mock-first.** `fixtures.json` documents every connector's real payload shape and lets the entire UI - including every error state - render with zero connectors via `?mock=1`. You develop and review against fixtures, then observe one real call per tool to confirm. Mock mode is the contract the live page must match.
+
+**Tests.** `test/` covers the parser gotchas (`parseD1Rows`, `parseSqlRows`) and the heartbeat CLI. Run them with `npm test` (or `node --test` directly) from the repo root.
