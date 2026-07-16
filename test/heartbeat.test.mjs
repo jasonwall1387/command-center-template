@@ -3,6 +3,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { heartbeat } from "../heartbeat/heartbeat.mjs";
 
+// getToken() prefers the ambient CF_API_TOKEN over the cfg passed in (12-factor: env wins at
+// runtime). Tests must not inherit that - on a machine where the var is set, a REAL token would
+// flow into assertions (and their failure output). Scrub it for the whole test process.
+delete process.env.CF_API_TOKEN;
+
 const cfg = { cfAccountId: "acct", d1DatabaseId: "db", cfApiToken: "tok" };
 const okFetch = (capture) => async (url, opts) => {
   capture.url = url;
