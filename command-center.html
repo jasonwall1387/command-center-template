@@ -1,0 +1,492 @@
+<title>Daily Command Center</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1a1d21; --mut:#6a7280; --line:#e3e6ea;
+          --ok:#1a9e55; --warn:#c98a00; --bad:#d64545; --accent:#4a6cf7; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#101216; --card:#181b21; --ink:#e8eaed; --mut:#8b93a1; --line:#262b33; } }
+  :root[data-theme="dark"] { --bg:#101216; --card:#181b21; --ink:#e8eaed; --mut:#8b93a1; --line:#262b33; }
+  :root[data-theme="light"] { --bg:#f6f7f9; --card:#fff; --ink:#1a1d21; --mut:#6a7280; --line:#e3e6ea; }
+  body { background:var(--bg); color:var(--ink); font:14px/1.45 system-ui,Segoe UI,sans-serif; margin:0; padding:16px; }
+  #strip { display:flex; gap:18px; flex-wrap:wrap; align-items:baseline; padding:10px 14px; margin-bottom:14px;
+           background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  #strip .big { font-size:17px; font-weight:600; }
+  #grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(380px,1fr)); gap:14px; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; min-height:120px; }
+  .panel.full { grid-column:1 / -1; }
+  .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:0 0 8px; }
+  .panel .status { font-size:11px; color:var(--mut); margin-top:8px; }
+  .panel.err .body { opacity:.45; }
+  .panel .errbox { color:var(--bad); font-size:12px; margin-top:6px; }
+  .row { display:flex; gap:8px; padding:4px 0; border-bottom:1px solid var(--line); align-items:baseline; }
+  .row:last-child { border-bottom:0; }
+  .mut { color:var(--mut); } .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  .pill { font-size:11px; border-radius:99px; padding:1px 8px; border:1px solid var(--line); }
+  .pill.ok { border-color:var(--ok); } .pill.warn { border-color:var(--warn); } .pill.bad { border-color:var(--bad); color:var(--bad); }
+  button { background:var(--accent); color:#fff; border:0; border-radius:6px; padding:3px 10px; font-size:12px; cursor:pointer; }
+  button:disabled { background:var(--line); color:var(--mut); cursor:not-allowed; }
+  button.ghost { background:transparent; color:var(--accent); border:1px solid var(--line); }
+  input, textarea { background:var(--bg); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; width:100%; box-sizing:border-box; }
+  a { color:var(--accent); }
+  #overlay { display:none; position:fixed; inset:0; background:var(--bg); z-index:9; padding:40px; text-align:center; }
+  .md h1,.md h2,.md h3 { font-size:15px; margin:10px 0 4px; } .md ul { margin:4px 0; padding-left:18px; }
+  .md pre { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; overflow-x:auto; }
+</style>
+<div id="overlay"></div>
+<header id="strip"><span class="big" id="strip-date"></span><span id="strip-meet"></span><span id="strip-tasks"></span><span id="strip-mail"></span><span id="strip-health"></span></header>
+<main id="grid">
+  <section class="panel" id="p-schedule"><h2>Schedule</h2><div class="body"></div><div class="errbox"></div><div class="status"></div></section>
+  <section class="panel" id="p-tasks"><h2>Tasks</h2><div class="body"></div><div class="errbox"></div><div class="status"></div></section>
+  <section class="panel" id="p-inbox"><h2>Inbox</h2><div class="body"></div><div class="errbox"></div><div class="status"></div></section>
+  <section class="panel" id="p-health"><h2>Automation health</h2><div class="body"></div><div class="errbox"></div><div class="status"></div></section>
+  <section class="panel" id="p-metrics"><h2>Metrics</h2><div class="body"></div><div class="errbox"></div><div class="status"></div></section>
+  <section class="panel full" id="p-brief"><h2>Latest daily brief</h2><details><summary class="mut">expand</summary><div class="body md"></div></details><div class="errbox"></div><div class="status"></div></section>
+</main>
+<script>
+// ============================================================================
+// USER CONFIG - everything you need to edit lives between these fences.
+// Fill these in, delete the panels you don't want (see PANELS at the bottom),
+// then publish from Claude Code (see README "Publish").
+// ============================================================================
+const CFG = {
+  tz: "America/Chicago",                       // your IANA timezone
+  d1DatabaseId: "YOUR-D1-DATABASE-UUID",       // Cloudflare D1 db holding job_runs (health panel; optional)
+  supabaseProjectRef: "YOUR-PROJECT-REF",      // Supabase project for the metrics panel (optional)
+  // One read-only SELECT returning a single row of name:number pairs - each pair
+  // renders as "<name>: <value>" in the Metrics panel. Adjust to YOUR schema.
+  metricsSql: "SELECT (SELECT count(*) FROM your_table)::int AS example_count;",
+};
+// ============================================================================
+// Server display names + tool names + input builders. Display names must match
+// `claude mcp list` output exactly.
+const CALLS = {
+  calendarEvents:  { server:"Google Calendar", tool:"list_events", input:()=>{ const [a,b]=chicagoDayBounds(); return { startTime:a, endTime:b, timeZone:CFG.tz, orderBy:"startTime" }; } },
+  // limit: the tool defaults to 10 and silently sets hasMore - without this the panel caps at
+  // 10 tasks and the strip under-reports the real count. 50 covers a realistic day; hasMore is
+  // surfaced in the panel rather than swallowed.
+  tasksToday:      { server:"Todoist", tool:"find-tasks-by-date", input:()=>({ startDate:"today", daysCount:1, overdueOption:"include-overdue", limit:50 }) },
+  completeTask:    { server:"Todoist", tool:"complete-tasks", input:(id)=>({ ids:[id] }) },
+  rescheduleTask:  { server:"Todoist", tool:"reschedule-tasks", input:(id,date)=>({ tasks:[{ id, date }] }) },
+  unreadThreads:   { server:"Gmail", tool:"search_threads", input:()=>({ query:"in:inbox is:unread", pageSize:25 }) },
+  archiveThread:   { server:"Gmail", tool:"unlabel_thread", input:(threadId)=>({ threadId, labelIds:["INBOX"] }) },
+  unarchiveThread: { server:"Gmail", tool:"label_thread", input:(threadId)=>({ threadId, labelIds:["INBOX"] }) },
+  createDraft:     { server:"Gmail", tool:"create_draft", input:(to,subject,body)=>({ to:Array.isArray(to)?to:[to], subject, body }) },
+  healthRuns:      { server:"Cloudflare Developer Platform", tool:"d1_database_query", input:()=>({ database_id:CFG.d1DatabaseId, sql:"SELECT job, MAX(finished_at) AS last_finished, status, summary FROM job_runs GROUP BY job" }) },
+  // expects a daily_brief(brief_date, markdown) table - delete this panel if you don't have one
+  latestBrief:     { server:"Cloudflare Developer Platform", tool:"d1_database_query", input:()=>({ database_id:CFG.d1DatabaseId, sql:"SELECT brief_date, markdown FROM daily_brief ORDER BY id DESC LIMIT 1" }) },
+  metrics:         { server:"Supabase", tool:"execute_sql", input:()=>({ project_id:CFG.supabaseProjectRef, query:CFG.metricsSql }) },
+  // --- optional: delete if you don't use Apollo.io ---
+  apolloSequences: { server:"Apollo.io", tool:"apollo_emailer_campaigns_search", input:()=>({ per_page:"25" }) },
+};
+const qp = new URLSearchParams(location.search);
+const MOCK = qp.has("mock");
+const FAIL = Object.fromEntries((qp.get("fail")||"").split(",").filter(Boolean).map(s=>s.split(":"))); // callKey -> code
+let FIXTURES = null;
+
+// ==== helpers ==================================================================
+const $ = (sel, root=document) => root.querySelector(sel);
+const escapeHtml = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtAgo = (ts) => { const m = Math.round((Date.now()-ts)/60000);
+  return m < 1 ? "just now" : m < 60 ? `${m}m ago` : `${Math.floor(m/60)}h ${m%60}m ago`; };
+const asChicago = (d) => new Date(new Date(d).toLocaleString("en-US", { timeZone: CFG.tz }));
+// A CFG value that is still the placeholder text is treated as "not configured yet".
+const isPlaceholder = v => /^YOUR-/.test(v);
+function chicagoDayBounds() {
+  const chiNow = asChicago(new Date());
+  const start = new Date(chiNow); start.setHours(0,0,0,0);
+  const end = new Date(start); end.setDate(end.getDate()+1);
+  const utcShift = Date.now() - chiNow.getTime(); // approx offset; DST edges acceptable per spec
+  return [new Date(start.getTime()+utcShift).toISOString(), new Date(end.getTime()+utcShift).toISOString()];
+}
+
+// ==== 2. mcp adapter ===========================================================
+const AUTHZ = new Set(["needs_reauth","server_not_connected","blocked_by_policy","approval_required"]);
+function errCopy(e) {
+  switch (e.code) {
+    case "needs_reauth":        return `Reconnect ${e.server||"connector"} in claude.ai Settings -> Connectors`;
+    case "server_not_connected":
+    case "selection_required":  return `Add or choose ${e.server||"connector"} in claude.ai Settings -> Connectors`;
+    case "server_unavailable":  return "Connector temporarily unreachable - showing last good data";
+    case "tool_error":          return `Tool error: ${e.message}`;
+    case "not_granted":
+    case "capability_disabled":
+    case "capability_removed":  return "Live data unavailable in this view - open from claude.ai with connectors enabled";
+    default:                    return `Error (${e.code||"upstream_error"}): ${e.message||""}`;
+  }
+}
+// Display arm. Delivers {ok:true,payload,storedAt} or {ok:false,error}. Returns unsubscribe.
+function watchData(key, input, { interval = 60000 } = {}, cb) {
+  const c = CALLS[key];
+  if (MOCK) {
+    queueMicrotask(() => FAIL[key]
+      ? cb({ ok:false, error:{ code:FAIL[key], server:c.server, message:`mock ${FAIL[key]}` } })
+      : cb({ ok:true, payload:FIXTURES.mock[key], storedAt:Date.now() }));
+    return () => {};
+  }
+  if (!window.claude?.mcp) {
+    queueMicrotask(() => cb({ ok:false, error:{ code:"capability_disabled", message:"window.claude.mcp missing" } }));
+    return () => {};
+  }
+  return window.claude.mcp.watchTool(c.server, c.tool, input, (ev) => {
+    if (ev.type === "data") cb({ ok:true, payload:ev.result.payload, storedAt:ev.result.cache?.storedAt ?? Date.now() });
+    else cb({ ok:false, error:ev.error });
+  }, { refetchInterval: interval });
+}
+// Action arm. One shot, never auto-retried (contract: failure is not proof it did not run).
+async function act(key, ...args) {
+  const c = CALLS[key];
+  if (MOCK) { await new Promise(r=>setTimeout(r,250)); if (FAIL[key]) throw { code:FAIL[key], server:c.server, message:`mock ${FAIL[key]}` }; return { payload:{ ok:true } }; }
+  const res = await window.claude.mcp.callTool(c.server, c.tool, c.input(...args));
+  try { await window.claude.mcp.invalidate(c.server); } catch {} // refetch watched reads; rejection = nothing cached
+  return res;
+}
+async function boot(startPanels) {
+  if (MOCK) { FIXTURES = await (await fetch("./fixtures.json")).json(); }
+  $("#strip-date").textContent = new Date().toLocaleDateString("en-US", { timeZone:CFG.tz, weekday:"long", month:"long", day:"numeric" });
+  startPanels();
+}
+
+// ==== 3. panel framework =======================================================
+const PANEL_STATE = new Map(); // id -> { error: code|null, hasData: bool }
+const UNSUBS = [];
+function pageOverlayCheck() {
+  const st = [...PANEL_STATE.values()];
+  const allSame = st.length && st.every(s => s.error && s.error === st[0].error);
+  const ov = $("#overlay");
+  if (allSame) {
+    ov.style.display = "block";
+    ov.innerHTML = `<h2>Dashboard unavailable</h2><p>${escapeHtml(errCopy({ code: st[0].error, message: "" }))}</p>
+      <p><button onclick="location.reload()">Reload</button></p>`;
+  } else ov.style.display = "none";
+}
+function registerPanel({ id, key, input = null, interval = 60000, render }) {
+  const sec = $(`#p-${id}`), body = $(".body", sec), status = $(".status", sec), errbox = $(".errbox", sec);
+  PANEL_STATE.set(id, { error: null, hasData: false });
+  const state = PANEL_STATE.get(id);
+  // First-delivery watchdog. Observed against live connectors: a watch can occasionally deliver
+  // nothing on load (sibling watches on the same connector are fine), and an empty body reads as
+  // broken. Show loading immediately, then an honest still-waiting note; the watch's own refresh
+  // recovers.
+  body.innerHTML = `<div class="mut">loading...</div>`;
+  const watchdog = setTimeout(() => {
+    if (!state.hasData && !state.error) body.innerHTML = `<div class="mut">still waiting for ${escapeHtml(CALLS[key].server)} - refreshes every ${Math.round(interval/1000)}s</div>`;
+  }, 20000);
+  const unsub = watchData(key, input ?? CALLS[key].input(), { interval }, (ev) => {
+    clearTimeout(watchdog);
+    if (ev.ok) {
+      state.error = null; state.hasData = true;
+      sec.classList.remove("err"); errbox.textContent = "";
+      try { render(ev.payload, body); } catch (e) { errbox.textContent = `Render error: ${escapeHtml(e.message)}`; }
+      status.textContent = `updated ${fmtAgo(ev.storedAt)}`;
+      status.dataset.storedAt = ev.storedAt;
+    } else {
+      state.error = ev.error.code;
+      if (AUTHZ.has(ev.error.code)) { body.innerHTML = ""; state.hasData = false; } // retract on authz denial
+      sec.classList.add("err");
+      errbox.textContent = errCopy(ev.error);
+      if (state.hasData) errbox.textContent += " (last good data shown)";
+    }
+    pageOverlayCheck();
+  });
+  UNSUBS.push(unsub); // store before anything can fire is guaranteed: first delivery is >= a microtask away
+}
+// "updated Xm ago" ticker driven by each panel's storedAt anchor (never re-stamped).
+setInterval(() => document.querySelectorAll(".panel .status[data-stored-at]").forEach(s => {
+  s.textContent = `updated ${fmtAgo(Number(s.dataset.storedAt))}`; }), 30000);
+// Today strip store. Panels publish derived values; null means unknown.
+const STRIP = { meetCount:null, nextMeet:null, openTasks:null, overdue:null, unread:null, unhealthy:null };
+function strip(k, v) {
+  STRIP[k] = v;
+  $("#strip-meet").textContent  = STRIP.meetCount === null ? "" :
+    `${STRIP.meetCount} meeting${STRIP.meetCount===1?"":"s"}${STRIP.nextMeet ? ` - next ${STRIP.nextMeet}` : ""}`;
+  $("#strip-tasks").textContent = STRIP.openTasks === null ? "" :
+    `${STRIP.openTasks} open task${STRIP.openTasks===1?"":"s"}${STRIP.overdue ? ` (${STRIP.overdue} overdue)` : ""}`;
+  $("#strip-mail").textContent  = STRIP.unread === null ? "" : `${STRIP.unread} unread`;
+  const h = $("#strip-health");
+  h.innerHTML = STRIP.unhealthy ? `<span class="pill bad">${STRIP.unhealthy} job${STRIP.unhealthy===1?"":"s"} unhealthy</span>` : "";
+}
+// ==== 4. panels ================================================================
+function panelSchedule() {
+  registerPanel({ id: "schedule", key: "calendarEvents", interval: 60000, render: (payload, body) => {
+    // Field names per fixtures.json tools.calendarEvents / meta.reconcile CALENDAR
+    const events = (payload?.events || [])
+      .map(e => {
+        const locUrl = (e.location || "").match(/^https?:\S+$/)?.[0] || null;
+        return {
+          title: e.summary || "(untitled)",
+          start: e.start?.dateTime || e.start?.date || e.start,
+          end:   e.end?.dateTime   || e.end?.date   || e.end,
+          link:  e.hangoutLink || locUrl || e.htmlLink || null,
+          linkLabel: e.hangoutLink || locUrl ? "join" : (e.htmlLink ? "open" : null),
+          allDay: !!e.start?.date && !e.start?.dateTime,
+        };
+      })
+      .sort((a,b) => String(a.start).localeCompare(String(b.start)));
+    body.innerHTML = events.length ? events.map(e => `
+      <div class="row">
+        <span class="mut" style="min-width:90px">${e.allDay ? "all day" : escapeHtml(asChicago(e.start).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit"}))}</span>
+        <span>${escapeHtml(e.title)}</span>
+        ${e.link ? `<a href="${escapeHtml(e.link)}" target="_blank" rel="noopener">${e.linkLabel}</a>` : ""}
+      </div>`).join("") : `<div class="mut">No meetings today</div>`;
+    const upcoming = events.filter(e => !e.allDay && new Date(e.start) > new Date());
+    strip("meetCount", events.length);
+    strip("nextMeet", upcoming[0] ? asChicago(upcoming[0].start).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit"}) : null);
+  }});
+}
+function panelTasks() {
+  registerPanel({ id: "tasks", key: "tasksToday", interval: 60000, render: (payload, body) => {
+    // Field names per fixtures meta.reconcile TODOIST - flat dueDate, no url field
+    const todayChi = new Date().toLocaleDateString("en-CA", { timeZone: CFG.tz });
+    const tasks = (payload?.tasks || [])
+      .filter(t => !t.checked)
+      .map(t => {
+        const dueDay = (t.dueDate || "").slice(0, 10);
+        return {
+          id: t.id,
+          content: t.content,
+          priority: t.priority,
+          url: `https://app.todoist.com/app/task/${t.id}`,
+          overdue: dueDay ? dueDay < todayChi : false,
+        };
+      })
+      .sort((a,b) => (b.overdue - a.overdue) || (String(a.priority).localeCompare(String(b.priority))));
+    body.innerHTML = tasks.length ? tasks.map(t => `
+      <div class="row" data-task="${escapeHtml(String(t.id))}">
+        <input type="checkbox" style="width:auto" title="Complete">
+        <span class="pill ${t.overdue ? "bad" : ""}">${escapeHtml(String(t.priority||"p4"))}</span>
+        <span style="flex:1">${escapeHtml(t.content)}${t.overdue ? ' <span class="bad">overdue</span>' : ""}</span>
+        <button class="ghost" data-act="tomorrow">-&gt; tomorrow</button>
+        <a href="${escapeHtml(t.url)}" target="_blank" rel="noopener">open</a>
+      </div>`).join("") : `<div class="mut">Nothing due today</div>`;
+    // Never hide a cap: if the API still paged, say so instead of implying this is everything.
+    if (payload?.hasMore) body.innerHTML += `<div class="mut" style="padding-top:4px">showing first ${tasks.length} - more exist in Todoist</div>`;
+    strip("openTasks", tasks.length);
+    strip("overdue", tasks.filter(t => t.overdue).length);
+    body.querySelectorAll("[data-task]").forEach(row => {
+      const id = row.dataset.task;
+      row.querySelector("input").onchange = (e) => taskAction(e.target, "completeTask", id);
+      row.querySelector("[data-act=tomorrow]").onclick = (e) => {
+        const chiTomorrow = new Date(asChicago(new Date()).getTime() + 86400000).toLocaleDateString("en-CA");
+        taskAction(e.target, "rescheduleTask", id, chiTomorrow);
+      };
+    });
+  }});
+}
+// Shared write-action wrapper: disable control, never auto-retry, re-arm on failure.
+async function taskAction(ctl, key, ...args) {
+  ctl.disabled = true;
+  try { await act(key, ...args); }
+  catch (e) { ctl.disabled = false; if (ctl.type === "checkbox") ctl.checked = false;
+    alert(errCopy(e) + "\nThe action may or may not have applied - the list refreshes to show current state."); }
+}
+// Morning-brief skip rules: newsletters, notifications, verification codes are not "important".
+const NOISE_RE = /unsubscribe|newsletter|no-?reply|noreply|verification code|security code|receipt|notification|digest|marketing/i;
+function panelInbox() {
+  registerPanel({ id: "inbox", key: "unreadThreads", interval: 60000, render: (payload, body) => {
+    // Field names per fixtures meta.reconcile GMAIL - fields on last message of each thread
+    const threads = (payload?.threads || [])
+      .map(t => {
+        const msgs = t.messages || [];
+        const last = msgs[msgs.length - 1] || {};
+        return {
+          id: t.id,
+          from: last.sender || "",
+          subject: last.subject || "(no subject)",
+          snippet: last.snippet || "",
+        };
+      });
+    const important = (t) => !NOISE_RE.test(`${t.from} ${t.subject} ${t.snippet}`);
+    const unreadCount = payload?.resultCountEstimate != null
+      ? Number(payload.resultCountEstimate) || threads.length
+      : threads.length;
+    body.innerHTML = (threads.length ? threads.map(t => `
+      <div class="row" data-thread="${escapeHtml(String(t.id))}">
+        ${important(t) ? '<span class="pill warn">likely important</span>' : ""}
+        <span style="flex:1"><b>${escapeHtml(t.from)}</b> ${escapeHtml(t.subject)}</span>
+        <button class="ghost" data-act="archive">archive</button>
+        <a href="https://mail.google.com/mail/u/0/#inbox/${escapeHtml(String(t.id))}" target="_blank" rel="noopener">open</a>
+      </div>`).join("") : `<div class="mut">Inbox zero (unread)</div>`)
+      + `<div class="row" style="border:0"><details style="width:100%"><summary class="mut">compose a draft (never sends)</summary>
+           <input id="draft-to" placeholder="to"><input id="draft-subj" placeholder="subject" style="margin-top:4px">
+           <textarea id="draft-body" rows="3" style="margin-top:4px"></textarea>
+           <button id="draft-btn" style="margin-top:4px">Create draft in Gmail</button><span id="draft-msg" class="mut"></span>
+         </details></div>`;
+    strip("unread", unreadCount);
+    body.querySelectorAll("[data-thread]").forEach(row => {
+      row.querySelector("[data-act=archive]").onclick = (e) => taskAction(e.target, "archiveThread", row.dataset.thread);
+    });
+    $("#draft-btn", body).onclick = async (e) => {
+      const to = $("#draft-to", body).value.trim(), subj = $("#draft-subj", body).value.trim(), txt = $("#draft-body", body).value;
+      if (!to || !subj) { $("#draft-msg", body).textContent = "to + subject required"; return; }
+      e.target.disabled = true;
+      try { await act("createDraft", to, subj, txt); $("#draft-msg", body).textContent = "draft created - finish and send it in Gmail"; }
+      catch (err) { $("#draft-msg", body).textContent = errCopy(err); }
+      finally { e.target.disabled = false; }
+    };
+  }});
+}
+// D1 via the Cloudflare connector delivers [ { results: [...rows], success, meta } ] - observed
+// against live connectors (the raw REST envelope, not unwrapped). Accept the plausible variants
+// too so a connector-side change cannot silently empty the panel. Order matters: the wrapped forms
+// are checked before the bare-array case, or [ {results} ] would be mistaken for the rows themselves.
+function parseD1Rows(p) {
+  for (const c of [p?.results, p?.[0]?.results, p?.result?.[0]?.results, p]) {
+    if (Array.isArray(c)) return c;
+  }
+  return [];
+}
+// Your scheduled jobs and when they are expected to run (drives green/amber/red).
+// kind "daily" needs at:"HH:MM"; kind "hourly" needs windowStart/windowEnd.
+const JOBS = [
+  { job:"nightly-backup",  label:"Nightly backup",  kind:"daily",  at:"03:00", graceMin:120 },
+  { job:"hourly-sync",     label:"Hourly sync",     kind:"hourly", windowStart:"07:00", windowEnd:"21:00", graceMin:120 },
+];
+function expectedLastRun(j) {
+  const chi = asChicago(new Date());
+  if (j.kind === "daily") {
+    const [h,m] = j.at.split(":").map(Number);
+    const t = new Date(chi); t.setHours(h,m,0,0);
+    if (t > chi) t.setDate(t.getDate()-1);
+    return t;
+  }
+  const [sh,sm] = j.windowStart.split(":").map(Number);
+  const [eh,em] = j.windowEnd.split(":").map(Number);
+  const start = new Date(chi); start.setHours(sh,sm,0,0);
+  const end   = new Date(chi); end.setHours(eh,em,0,0);
+  if (chi < start) { const y = new Date(end); y.setDate(y.getDate()-1); return y; } // before today's window
+  const cap = chi < end ? chi : end;
+  return new Date(start.getTime() + Math.floor((cap - start) / 3600000) * 3600000);
+}
+function jobHealth(j, row) { // row = { last_finished, status, summary } | undefined
+  if (!row?.last_finished) return { cls:"bad", note:"never ran" };
+  const lateMin = (expectedLastRun(j) - asChicago(row.last_finished)) / 60000;
+  if (row.status === "error") return { cls:"bad", note:"last run errored" };
+  if (row.status === "partial") return { cls:"warn", note:"last run partial" };
+  if (lateMin <= 5) return { cls:"ok", note:"" };
+  if (lateMin <= j.graceMin) return { cls:"warn", note:`${Math.round(lateMin)}m behind` };
+  return { cls:"bad", note:`${Math.round(lateMin/60)}h behind` };
+}
+function panelHealth() {
+  const body = $("#p-health .body");
+  if (!MOCK && isPlaceholder(CFG.d1DatabaseId)) {
+    body.innerHTML = `<div class="mut">configure CFG.d1DatabaseId to enable this panel (see README)</div>`;
+    return;
+  }
+  // 60s interval (not 300s): a missed or empty first delivery self-heals within a minute.
+  registerPanel({ id:"health", key:"healthRuns", interval:60000, render: (payload, body) => {
+    const rows = parseD1Rows(payload);
+    // Observed against live connectors: D1 can transiently answer success-with-zero-rows while
+    // the table has data. A false-red "never ran" tile is a false alarm a health panel must not
+    // raise; say what is actually known instead. A genuinely empty job_runs only happens pre-adoption.
+    if (!rows.length) {
+      body.innerHTML = `<div class="mut">no heartbeat rows in this read (transient D1 empty result or pre-adoption) - retrying every 60s</div>`;
+      strip("unhealthy", null);
+      return;
+    }
+    const byJob = Object.fromEntries(rows.map(r => [r.job, r]));
+    let unhealthy = 0;
+    body.innerHTML = JOBS.map(j => {
+      const h = jobHealth(j, byJob[j.job]);
+      if (h.cls !== "ok") unhealthy++;
+      const last = byJob[j.job]?.last_finished;
+      return `<div class="row">
+        <span class="pill ${h.cls}">${h.cls === "ok" ? "ok" : h.cls === "warn" ? "late" : "down"}</span>
+        <span style="flex:1">${escapeHtml(j.label)}</span>
+        <span class="mut">${last ? escapeHtml(asChicago(last).toLocaleString("en-US",{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})) : "-"}</span>
+        <span class="mut">${escapeHtml(byJob[j.job]?.summary || h.note)}</span>
+        <button disabled title="queued runs land in v1.5">Run now</button>
+      </div>`;
+    }).join("");
+    strip("unhealthy", unhealthy);
+  }});
+}
+// Supabase execute_sql hands back its rows inside a text envelope
+// ("Below is the result ... <untrusted-data-UUID>[ {..} ]</untrusted-data-UUID> ...").
+// That text does not parse as JSON, so the runtime delivers it as a raw STRING - none of the
+// plain object/array shapes match. Observed against live connectors; the D1 connector differs
+// and does return structured rows, so this helper is Supabase-only. Row values stay untrusted:
+// always render via escapeHtml, never raw into innerHTML.
+function parseSqlRows(p) {
+  if (Array.isArray(p)) return p;
+  if (Array.isArray(p?.rows)) return p.rows;
+  if (Array.isArray(p?.results)) return p.results;
+  const text = typeof p === "string" ? p : (typeof p?.result === "string" ? p.result : null);
+  if (!text) return [];
+  // Gotcha: the envelope's own prose names the tag BEFORE the data block ("...within the below
+  // <untrusted-data-ID> boundaries"), so the first opening tag is not the data. Collect every
+  // candidate and take the first that actually parses, ending with a bracket slice.
+  const candidates = [];
+  const re = /<untrusted-data-[^>]*>([\s\S]*?)<\/untrusted-data-/g;
+  let m;
+  while ((m = re.exec(text)) !== null) candidates.push(m[1]);
+  const a = text.indexOf("["), b = text.lastIndexOf("]");
+  if (a !== -1 && b > a) candidates.push(text.slice(a, b + 1));
+  for (const c of candidates) {
+    try { const v = JSON.parse(c.trim()); return Array.isArray(v) ? v : [v]; } catch {}
+  }
+  return [];
+}
+function panelMetrics() {
+  const body = $("#p-metrics .body");
+  if (!MOCK && isPlaceholder(CFG.supabaseProjectRef)) {
+    body.innerHTML = `<div class="mut">configure CFG.supabaseProjectRef to enable this panel (see README)</div>`;
+    return;
+  }
+  body.innerHTML = `<div id="mt-metrics"><span class="mut">Metrics loading...</span></div>
+                    <!-- --- optional: delete if you don't use Apollo.io --- -->
+                    <div id="mt-apollo" style="margin-top:6px"><span class="mut">Apollo loading...</span></div>`;
+  const sub = (id, key, interval, draw) => {
+    const el = $(id);
+    UNSUBS.push(watchData(key, CALLS[key].input(), { interval }, (ev) => {
+      if (ev.ok) { try { draw(ev.payload, el); } catch (e) { el.innerHTML = `<span class="bad">render: ${escapeHtml(e.message)}</span>`; } }
+      else el.innerHTML = `<span class="${AUTHZ.has(ev.error.code) ? "bad" : "warn"}">${escapeHtml(errCopy(ev.error))}</span>`;
+    }));
+  };
+  sub("#mt-metrics", "metrics", 300000, (p, el) => {
+    const r = parseSqlRows(p)[0] || {};
+    const pairs = Object.entries(r).map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(String(v))}`);
+    el.innerHTML = pairs.length ? `<b>Metrics</b> - ${pairs.join(", ")}` : `<span class="mut">no rows returned</span>`;
+  });
+  // --- optional: delete if you don't use Apollo.io ---
+  sub("#mt-apollo", "apolloSequences", 300000, (p, el) => {
+    // Field names per fixtures meta.reconcile APOLLO - unique_scheduled as enrolled proxy
+    const seqs = p?.emailer_campaigns || [];
+    const active = seqs.filter(s => s.active);
+    const enrolled = seqs.reduce((n, s) => n + (s.unique_scheduled ?? 0), 0);
+    el.innerHTML = `<b>Apollo</b> - ${seqs.length} sequences, ${active.length} active, ${enrolled} enrolled`
+      + (!active.length || !enrolled ? ' <span class="pill bad">outreach idle</span>' : "");
+  });
+  // This panel self-contains failures; do not put it in PANEL_STATE
+  // (a null-error entry would block the page-wide overlay vote).
+  $("#p-metrics .status").textContent = "refreshed every 5m";
+}
+function mdToHtml(md) {
+  const esc = escapeHtml(md);
+  const blocks = esc.split(/\r?\n\r?\n/);
+  return blocks.map(b => {
+    if (/^```/.test(b)) return `<pre>${b.replace(/^```\w*\r?\n?|```$/g, "")}</pre>`;
+    if (/^#{1,4} /.test(b)) { const level = b.match(/^#+/)[0].length; return `<h${level}>${inline(b.replace(/^#+ /, ""))}</h${level}>`; }
+    if (/^[-*] /m.test(b)) return `<ul>${b.split(/\r?\n/).filter(l => /^[-*] /.test(l)).map(l => `<li>${inline(l.slice(2))}</li>`).join("")}</ul>`;
+    return `<p>${inline(b)}</p>`;
+  }).join("");
+  function inline(s) {
+    return s.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+            .replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  }
+}
+function panelBrief() {
+  const body = $("#p-brief .body");
+  if (!MOCK && isPlaceholder(CFG.d1DatabaseId)) {
+    body.innerHTML = `<div class="mut">configure CFG.d1DatabaseId to enable this panel (see README)</div>`;
+    return;
+  }
+  registerPanel({ id:"brief", key:"latestBrief", interval:300000, render: (payload, body) => {
+    const row = parseD1Rows(payload)[0];
+    body.innerHTML = row
+      ? `<div class="mut">${escapeHtml(row.brief_date)}</div>${mdToHtml(row.markdown)}`
+      : `<div class="mut">No brief in D1 yet</div>`;
+  }});
+}
+// ==== 5. boot ==================================================================
+// PANELS - delete a call below to remove that panel from the page.
+boot(() => { panelSchedule(); panelTasks(); panelInbox(); panelHealth(); panelMetrics(); panelBrief(); });
+</script>
