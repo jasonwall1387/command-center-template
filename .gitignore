@@ -1,3 +1,4 @@
 fixtures.local.json
 node_modules/
 heartbeat/config.json
+.superpowers/
