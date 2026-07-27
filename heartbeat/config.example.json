@@ -1,5 +1,8 @@
 {
   "cfAccountId": "YOUR-ACCOUNT-ID",
   "d1DatabaseId": "YOUR-DB-UUID",
-  "infisicalSecretName": "CF_D1_TOKEN"
+  "infisicalSecretName": "CF_D1_TOKEN",
+  "infisicalProjectId": "",
+  "infisicalEnv": "prod",
+  "infisicalPath": "/"
 }

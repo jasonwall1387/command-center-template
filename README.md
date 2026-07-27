@@ -102,7 +102,16 @@ The Automation health panel is driven by a `job_runs` table your automations wri
 wrangler d1 execute <DB_NAME> --remote --file heartbeat/schema.sql
 ```
 
-2. Copy `heartbeat/config.example.json` to `heartbeat/config.json` and fill in `cfAccountId` and `d1DatabaseId`. The Cloudflare API token is resolved from `CF_API_TOKEN`, else `cfApiToken` in the config, else Infisical using `infisicalSecretName` (default `CF_D1_TOKEN`). Put the same `d1DatabaseId` into `CFG.d1DatabaseId` in `command-center.html`.
+2. Copy `heartbeat/config.example.json` to `heartbeat/config.json` and fill in `cfAccountId` and `d1DatabaseId`. Put the same `d1DatabaseId` into `CFG.d1DatabaseId` in `command-center.html`.
+
+   The Cloudflare API token is resolved from `CF_API_TOKEN`, else `cfApiToken` in the config, else the Infisical CLI. The Infisical lookup always passes explicit flags, because a bare `infisical secrets get` resolves the CLI defaults (`env=dev`, `path=/`) and silently finds nothing when the secret lives anywhere else:
+
+   - `infisicalSecretName` - the secret name (default `CF_D1_TOKEN`)
+   - `infisicalProjectId` - the project id; falls back to the `INFISICAL_PROJECT_ID` environment variable, and the flag is omitted when neither is set (a workspace linked with `infisical init` still resolves)
+   - `infisicalEnv` - the environment slug (default `prod`)
+   - `infisicalPath` - the folder path (default `/`)
+
+   The lookup runs through a shell on purpose: on Windows the Infisical CLI is an npm `.cmd` shim that only a shell can execute.
 3. At the end of each automation, record a run:
 
 ```bash

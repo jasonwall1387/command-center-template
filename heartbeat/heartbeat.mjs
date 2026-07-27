@@ -1,7 +1,8 @@
 // heartbeat/heartbeat.mjs
 // Append one job_runs heartbeat row to a Cloudflare D1 database.
 // Contract: a heartbeat failure must NEVER fail the calling job - the CLI always exits 0.
-// Token resolution: CF_API_TOKEN env, else config.cfApiToken, else Infisical (secret name configurable).
+// Token resolution: CF_API_TOKEN env, else config.cfApiToken, else the Infisical CLI
+// (secret name, project id, environment, and path all configurable - see README).
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, dirname, basename } from "node:path";
@@ -14,13 +15,26 @@ function loadConfig() {
   return JSON.parse(readFileSync(join(HERE, "config.json"), "utf8").replace(/^\uFEFF/, ""));
 }
 
-function getToken(cfg) {
+// Runs a command through a shell on purpose: on Windows the Infisical CLI is installed as a
+// .cmd shim that only a shell can execute (execFileSync fails to spawn it).
+const runShell = (cmd) =>
+  execSync(cmd, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30000 });
+
+// Exported for tests. The Infisical call passes explicit flags: a bare `infisical secrets get`
+// resolves the CLI defaults (env=dev, path=/) and silently finds nothing when the secret
+// lives in any other environment or folder.
+export function getToken(cfg, execImpl = runShell) {
   if (process.env.CF_API_TOKEN) return process.env.CF_API_TOKEN;
   if (cfg.cfApiToken) return cfg.cfApiToken;
-  const t = execSync(`infisical secrets get ${cfg.infisicalSecretName || "CF_D1_TOKEN"} --plain`,
-    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30000 }).trim();
-  if (t) return t.split(/\r?\n/).pop().trim();
-  throw new Error("no Cloudflare API token available");
+  const name = cfg.infisicalSecretName || "CF_D1_TOKEN";
+  const projectId = cfg.infisicalProjectId || process.env.INFISICAL_PROJECT_ID;
+  const secEnv = cfg.infisicalEnv || "prod";
+  const secPath = cfg.infisicalPath || "/";
+  const cmd = `infisical secrets get ${name}${projectId ? ` --projectId ${projectId}` : ""} --env=${secEnv} --path=${secPath} --plain --silent`;
+  let out = "";
+  try { out = execImpl(cmd).trim(); } catch { /* CLI missing or lookup failed - report below */ }
+  if (out) return out.split(/\r?\n/).pop().trim();
+  throw new Error("no Cloudflare API token available (set CF_API_TOKEN, config cfApiToken, or store it in Infisical)");
 }
 
 export async function heartbeat(job, status, { summary = "", started = null, meta = null, cfg = null, fetchImpl = fetch } = {}) {
